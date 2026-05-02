@@ -10,6 +10,7 @@ Run: python ner_pipeline.py
 import pandas as pd
 import numpy as np
 import spacy
+import unicodedata
 from transformers import pipeline as hf_pipeline
 
 
@@ -23,7 +24,7 @@ def load_data(filepath="data/climate_articles.csv"):
         DataFrame with columns: id, text, source, language, category.
     """
     # TODO: Load the CSV and return the DataFrame
-    pass
+    return pd.read_csv(filepath)
 
 
 def explore_data(df):
@@ -41,7 +42,17 @@ def explore_data(df):
     """
     # TODO: Compute shape, language/category value_counts, and word-count
     #       statistics on df['text']
-    pass
+    word_counts = df['text'].str.split().apply(len)
+    return {
+        'shape': df.shape,
+        'lang_counts': df['language'].value_counts().to_dict(),
+        'category_counts': df['category'].value_counts().to_dict(),
+        'text_length_stats': {
+            'mean': word_counts.mean(),
+            'min': word_counts.min(),
+            'max': word_counts.max()
+        }
+    }
 
 
 def preprocess_text(text, nlp):
@@ -59,7 +70,9 @@ def preprocess_text(text, nlp):
     """
     # TODO: NFC-normalize the text, run it through nlp(), drop
     #       punctuation/whitespace tokens, return lowercased lemmas
-    pass
+    normalized = unicodedata.normalize('NFC', text)
+    doc = nlp(normalized)
+    return [token.lemma_.lower() for token in doc if not token.is_punct and not token.is_space]
 
 
 def extract_spacy_entities(df, nlp):
@@ -75,7 +88,19 @@ def extract_spacy_entities(df, nlp):
     """
     # TODO: Filter df to English rows, process each text with nlp,
     #       collect entities into rows, return as a DataFrame
-    pass
+    en_df = df[df['language'] == 'en'].copy()
+    entities = []
+    for _, row in en_df.iterrows():
+        doc = nlp(row['text'])
+        for ent in doc.ents:
+            entities.append({
+                'text_id': row['id'],
+                'entity_text': ent.text,
+                'entity_label': ent.label_,
+                'start_char': ent.start_char,
+                'end_char': ent.end_char
+            })
+    return pd.DataFrame(entities)
 
 
 def extract_hf_entities(df, ner_pipeline):
@@ -94,7 +119,31 @@ def extract_hf_entities(df, ner_pipeline):
     # TODO: Filter df to English rows, run each text through
     #       ner_pipeline, merge ## subword tokens, strip B-/I- prefix
     #       from labels (IOB format), return as a DataFrame
-    pass
+    en_df = df[df['language'] == 'en'].copy()
+    entities = []
+    for _, row in en_df.iterrows():
+        preds = ner_pipeline(row['text'])
+        merged = []
+        for pred in preds:
+            label_key = 'entity_group' if 'entity_group' in pred else 'entity'
+            label_raw = pred[label_key]
+            label = label_raw.split('-')[-1] if '-' in label_raw else label_raw
+            token = pred['word']
+            
+            if token.startswith('##'):
+                if merged:
+                    merged[-1]['entity_text'] += token.replace('##', '')
+                    merged[-1]['end_char'] = pred['end']
+            else:
+                merged.append({
+                    'text_id': row['id'],
+                    'entity_text': token,
+                    'entity_label': label,
+                    'start_char': pred['start'],
+                    'end_char': pred['end']
+                })
+        entities.extend(merged)
+    return pd.DataFrame(entities)
 
 
 def compare_ner_outputs(spacy_df, hf_df):
@@ -117,7 +166,18 @@ def compare_ner_outputs(spacy_df, hf_df):
     # TODO: Count entities per label for each system, compute totals,
     #       and derive the three overlap sets by matching on
     #       (text_id, entity_text)
-    pass
+    spacy_sets = set(zip(spacy_df['text_id'], spacy_df['entity_text']))
+    hf_sets = set(zip(hf_df['text_id'], hf_df['entity_text']))
+    
+    return {
+        'spacy_counts': spacy_df['entity_label'].value_counts().to_dict(),
+        'hf_counts': hf_df['entity_label'].value_counts().to_dict(),
+        'total_spacy': len(spacy_df),
+        'total_hf': len(hf_df),
+        'both': spacy_sets.intersection(hf_sets),
+        'spacy_only': spacy_sets.difference(hf_sets),
+        'hf_only': hf_sets.difference(spacy_sets)
+    }
 
 
 def evaluate_ner(predicted_df, gold_df):
@@ -138,13 +198,37 @@ def evaluate_ner(predicted_df, gold_df):
     """
     # TODO: Match predicted entities to gold entities by text_id +
     #       entity_text + entity_label, compute precision/recall/F1
-    pass
+    pred_set = set(zip(predicted_df['text_id'], predicted_df['entity_text'], predicted_df['entity_label']))
+    gold_set = set(zip(gold_df['text_id'], gold_df['entity_text'], gold_df['entity_label']))
+    
+    tp = len(pred_set.intersection(gold_set))
+    precision = tp / len(pred_set) if len(pred_set) > 0 else 0
+    recall = tp / len(gold_set) if len(gold_set) > 0 else 0
+    f1 = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+    
+    return {'precision': precision, 'recall': recall, 'f1': f1}
 
+
+def extract_multilingual_entities(df, multilingual_nlp):
+    """Extract entities from Arabic texts using multilingual spaCy model."""
+    ar_df = df[df['language'] == 'ar'].copy()
+    entities = []
+    for _, row in ar_df.iterrows():
+        doc = multilingual_nlp(row['text'])
+        for ent in doc.ents:
+            entities.append({
+                'text_id': row['id'],
+                'entity_text': ent.text,
+                'entity_label': ent.label_,
+                'start_char': ent.start_char,
+                'end_char': ent.end_char
+            })
+    return pd.DataFrame(entities)
 
 if __name__ == "__main__":
     # Load spaCy and HF models once, reuse across functions
     nlp = spacy.load("en_core_web_sm")
-    hf_ner = hf_pipeline("ner", model="dslim/bert-base-NER")
+    hf_ner = hf_pipeline("ner", model="dslim/bert-base-NER", aggregation_strategy="simple")
 
     # Load and explore
     df = load_data()
@@ -182,7 +266,23 @@ if __name__ == "__main__":
 
         # Evaluate against gold standard
         gold = pd.read_csv("data/gold_entities.csv")
+        
+        # Evaluate spaCy
         if spacy_entities is not None:
-            metrics = evaluate_ner(spacy_entities, gold)
-            if metrics is not None:
-                print(f"\nspaCy evaluation: {metrics}")
+            metrics_spacy = evaluate_ner(spacy_entities, gold)
+            if metrics_spacy is not None:
+                print(f"\nspaCy evaluation: {metrics_spacy}")
+        
+        # Evaluate Hugging Face
+        if hf_entities is not None:
+            metrics_hf = evaluate_ner(hf_entities, gold)
+            if metrics_hf is not None:
+                print(f"HF evaluation: {metrics_hf}")
+
+      
+       # Load multilingual model
+        nlp_multi = spacy.load("xx_ent_wiki_sm")
+
+    # Call the function
+        ar_entities = extract_multilingual_entities(df, nlp_multi)
+        print(f"\nArabic entities: {len(ar_entities)} total")
